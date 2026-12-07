@@ -88,7 +88,7 @@ cleanup() {
 
   log-status complete "Removed DNAT rule and restored route_localnet=$prev_route_localnet"
 }
-trap 'cleanup; exit 130' INT
+trap 'printf "\n"; cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 trap cleanup EXIT
 
