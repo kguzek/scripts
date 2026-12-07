@@ -1,0 +1,120 @@
+#!/usr/bin/env zsh
+set -euo pipefail
+
+PROGRAM_NAME="${0:t}"
+VIA_HOST="${VIA_HOST:-konrad@10.1.7.4}"
+TARGET_IP="${TARGET_IP:-192.168.0.1}"
+TARGET_PORT="${TARGET_PORT:-443}"
+LISTEN_PORT="${LISTEN_PORT:-18443}"
+
+print_help() {
+  cat <<EOF
+Usage: $PROGRAM_NAME --via HOST --target IP [OPTION]...
+
+Forward a TCP port to a target IP through an SSH host, while keeping the local
+destination IP/URL as the target IP (iptables OUTPUT DNAT + ssh -L).
+
+Useful when a remote service must be reached as its original IP (e.g. redirects
+or client-side checks), but the network is only reachable through an SSH host.
+
+Warning: while active, this hijacks TARGET_IP:TARGET_PORT system-wide.
+
+Options:
+      --via HOST          SSH host to tunnel through (default: $VIA_HOST)
+      --target IP         target IP to forward (default: $TARGET_IP)
+      --target-port N     target port on the remote network (default: $TARGET_PORT)
+      --listen-port N     local listen port for ssh -L (default: $LISTEN_PORT)
+  -h, --help              display help message and exit
+
+Environment:
+  VIA_HOST, TARGET_IP, TARGET_PORT, LISTEN_PORT
+
+Example:
+  $PROGRAM_NAME
+  # then open https://$TARGET_IP/
+EOF
+}
+
+zparseopts -D -E -- \
+  -via:=OPT_VIA \
+  -target:=OPT_TARGET \
+  -target-port:=OPT_TARGET_PORT \
+  -listen-port:=OPT_LISTEN_PORT \
+  {h,-help}=FLAG_HELP
+
+if [[ -n "$FLAG_HELP" ]]; then
+  print_help
+  exit 0
+fi
+
+[[ -n "${OPT_VIA:-}" ]] && VIA_HOST="${OPT_VIA[-1]}"
+[[ -n "${OPT_TARGET:-}" ]] && TARGET_IP="${OPT_TARGET[-1]}"
+[[ -n "${OPT_TARGET_PORT:-}" ]] && TARGET_PORT="${OPT_TARGET_PORT[-1]}"
+[[ -n "${OPT_LISTEN_PORT:-}" ]] && LISTEN_PORT="${OPT_LISTEN_PORT[-1]}"
+
+if [[ -z "$VIA_HOST" || -z "$TARGET_IP" ]]; then
+  log-status failed "$PROGRAM_NAME: --via and --target must not be empty"
+  print_help >&2
+  exit 2
+fi
+
+for value in "$TARGET_PORT" "$LISTEN_PORT"; do
+  if [[ ! "$value" == <-> ]]; then
+    log-status failed "$PROGRAM_NAME: invalid port '$value'"
+    exit 2
+  fi
+done
+
+prev_route_localnet="$(sysctl -n net.ipv4.conf.all.route_localnet)"
+ssh_pid=""
+cleaned_up=0
+
+cleanup() {
+  (( cleaned_up )) && return 0
+  cleaned_up=1
+  set +e
+  log-status info "Cleaning up..."
+
+  sudo iptables -t nat -D OUTPUT \
+    -d "$TARGET_IP" -p tcp --dport "$TARGET_PORT" \
+    -j DNAT --to-destination "127.0.0.1:$LISTEN_PORT" 2>/dev/null || true
+
+  sudo sysctl -w "net.ipv4.conf.all.route_localnet=$prev_route_localnet" >/dev/null 2>&1 || true
+
+  if [[ -n "$ssh_pid" ]] && kill -0 "$ssh_pid" 2>/dev/null; then
+    kill "$ssh_pid" 2>/dev/null || true
+    wait "$ssh_pid" 2>/dev/null || true
+  fi
+
+  log-status complete "Removed DNAT rule and restored route_localnet=$prev_route_localnet"
+}
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap cleanup EXIT
+
+log-status info "Requesting sudo (needed for iptables/sysctl)..."
+sudo -v
+
+log-status info "Starting SSH forward: localhost:$LISTEN_PORT -> $VIA_HOST -> ${TARGET_IP}:${TARGET_PORT}"
+ssh -N -o ExitOnForwardFailure=yes \
+  -L "127.0.0.1:${LISTEN_PORT}:${TARGET_IP}:${TARGET_PORT}" \
+  "$VIA_HOST" &
+ssh_pid=$!
+
+# Give SSH a moment to establish the local listener / fail fast on bad auth.
+sleep 1
+if ! kill -0 "$ssh_pid" 2>/dev/null; then
+  log-status failed "$PROGRAM_NAME: SSH forward exited early"
+  wait "$ssh_pid" || true
+  exit 1
+fi
+
+sudo sysctl -w net.ipv4.conf.all.route_localnet=1 >/dev/null
+sudo iptables -t nat -A OUTPUT \
+  -d "$TARGET_IP" -p tcp --dport "$TARGET_PORT" \
+  -j DNAT --to-destination "127.0.0.1:$LISTEN_PORT"
+
+log-status complete "Forward active: ${TARGET_IP}:${TARGET_PORT} -> via $VIA_HOST (local listener 127.0.0.1:${LISTEN_PORT})"
+log-status info "Press Ctrl+C to stop and undo iptables/sysctl changes."
+
+wait "$ssh_pid" || true
